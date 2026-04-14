@@ -13,6 +13,7 @@ user_data/*
 !user_data/freqaimodels
 !user_data/data/
 !user_data/run_custom.py
+!user_data/requirements.txt
 # Downloaded data (from Google Drive) and synthetic test data — not tracked in git
 user_data/data/usstock/
 user_data/data/polymarket/
@@ -30,6 +31,9 @@ freqtrade-plot.html
 freqtrade-profit-plot.html
 freqtrade/rpc/api_server/ui/*
 build_helpers/ta-lib/*
+
+# AOF trained model weights (regenerable via python -m aof.train)
+aof/models/*.zip
 
 # Macos related
 .DS_Store
@@ -130,6 +134,7 @@ target/
 !config_examples/config_freqai.example.json
 
 docker-compose-*.yml
+docker-compose.override.yml
 
 # Workflow results (regenerable via make e2e-*)
 results/

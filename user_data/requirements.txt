@@ -1,0 +1,4 @@
+# Custom dependencies for AOF (Agentic Optimization Framework).
+# Installed into the Docker image via Dockerfile — see the COPY/RUN block there.
+gymnasium==1.2.3
+stable-baselines3==2.7.1

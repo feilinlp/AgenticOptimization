@@ -29,7 +29,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from pipeline.config import AlphaType, PipelineConfig, StrategyType
+from pipeline.config import AlphaType, PipelineConfig, PortfolioAlgorithm, StrategyType
 from pipeline.results import PipelineResult, StageOutput
 from pipeline.verification import PipelineVerification
 from portfolio.PortfolioManagement import (
@@ -276,7 +276,13 @@ class PortfolioPipeline:
                     alpha = BollingerAlpha(df, metadata={"pair": pair})
                     df = alpha.process()
                     logger.debug(f"Applied Bollinger alpha to {pair}")
-                
+
+                elif alpha_type == AlphaType.RISK_FACTOR:
+                    from alpha.RiskFactorAlpha import RiskFactorAlpha
+                    alpha = RiskFactorAlpha(df, metadata={"pair": pair})
+                    df = alpha.process()
+                    logger.debug(f"Applied RiskFactor alpha to {pair}")
+
                 else:
                     logger.warning(f"Unknown alpha type: {alpha_type}")
             
@@ -327,6 +333,10 @@ class PortfolioPipeline:
         portfolio_cfg = self.config.portfolio
         pairs = list(prices.columns)
         
+        # Route to the appropriate portfolio algorithm
+        if portfolio_cfg.algorithm == PortfolioAlgorithm.AOF:
+            return self._compute_aof_weights(prices, enriched_data, portfolio_cfg.params)
+
         # Compute ONS weights if using ONS algorithm
         if portfolio_cfg.algorithm.value == "ons":
             params = portfolio_cfg.params
@@ -374,6 +384,105 @@ class PortfolioPipeline:
         logger.info(f"Constructed portfolio weights: {final_weights.shape[0]} rows × {final_weights.shape[1]} assets")
         return final_weights
     
+    def _compute_aof_weights(
+        self,
+        prices: pd.DataFrame,
+        enriched_data: Dict[str, pd.DataFrame],
+        params: dict,
+    ) -> pd.DataFrame:
+        """AOF Layer 2+3: run RL agent and apply MinVar blending.
+
+        For each pair the agent produces a per-bar conviction series.
+        These are converted to weights and blended with minimum-variance
+        weights (single-asset: direct mapping; multi-asset: 50/50 blend).
+        """
+        from aof.agent import AOFAgent, DEFAULT_MODEL_PATH
+        from alpha.RiskFactorAlpha import FEATURE_COLS
+
+        model_path = params.get("model_path", None)
+        agent = AOFAgent(model_path=model_path) if model_path else AOFAgent()
+        import pathlib
+        model_zip = pathlib.Path(str(agent.model_path) + ".zip")
+        if model_zip.exists():
+            agent.load()
+            logger.info("AOF agent loaded for pipeline weight computation.")
+        else:
+            logger.warning(
+                f"AOF model not found at {model_zip}. "
+                "Using neutral weights (0.5). Run python -m aof.train first."
+            )
+
+        pairs = list(prices.columns)
+        window_size = 20
+        n_features = len(FEATURE_COLS)
+        weights_dict: Dict[str, pd.Series] = {}
+
+        for pair in pairs:
+            df = enriched_data.get(pair)
+            if df is None or not all(c in df.columns for c in FEATURE_COLS):
+                logger.warning(f"{pair}: RiskFactor columns missing — using 0.5 weight")
+                weights_dict[pair] = pd.Series(0.5, index=prices.index)
+                continue
+
+            df = df.set_index("date") if "date" in df.columns else df
+            conviction = np.zeros(len(df), dtype=np.float32)
+            feat_arr = df[FEATURE_COLS].values.astype(np.float32)
+
+            for i in range(window_size, len(df)):
+                start = max(0, i - window_size + 1)
+                window = feat_arr[start: i + 1]
+                if len(window) < window_size:
+                    pad = np.zeros((window_size - len(window), n_features), dtype=np.float32)
+                    window = np.vstack([pad, window])
+                obs = window.flatten()
+                conviction[i] = agent.predict(obs)
+
+            raw_weight = (conviction + 1.0) / 2.0  # map [-1,1] → [0,1]
+            weight_series = pd.Series(raw_weight, index=df.index, name=pair)
+            weights_dict[pair] = weight_series.reindex(prices.index).fillna(0.5)
+
+        raw_weights_df = pd.DataFrame(weights_dict, index=prices.index)
+
+        # MinVar blend for multi-asset (Agarwal et al. 2006 inspiration)
+        if len(pairs) > 1:
+            lookback = 30
+            agent_alpha = 0.5
+            final_rows = []
+            for i in range(len(prices)):
+                row_w = raw_weights_df.iloc[i].values.astype(float)
+                row_w = np.clip(row_w, 0.0, 1.0)
+                total = row_w.sum()
+                norm_w = row_w / total if total > 1e-8 else np.ones(len(pairs)) / len(pairs)
+
+                if i >= lookback:
+                    try:
+                        ret = prices.iloc[i - lookback: i].pct_change().dropna()
+                        cov = ret.cov().values
+                        inv_cov = np.linalg.pinv(cov)
+                        ones = np.ones(len(pairs))
+                        mv_w = inv_cov @ ones / max(float(ones @ inv_cov @ ones), 1e-12)
+                        mv_w = np.maximum(mv_w, 0)
+                        mv_total = mv_w.sum()
+                        mv_w = mv_w / mv_total if mv_total > 1e-8 else np.ones(len(pairs)) / len(pairs)
+                    except Exception:
+                        mv_w = np.ones(len(pairs)) / len(pairs)
+                else:
+                    mv_w = np.ones(len(pairs)) / len(pairs)
+
+                blended = agent_alpha * norm_w + (1.0 - agent_alpha) * mv_w
+                blended = blended / max(blended.sum(), 1e-10)
+                final_rows.append(blended)
+
+            final_weights = pd.DataFrame(final_rows, index=prices.index, columns=pairs)
+        else:
+            final_weights = raw_weights_df.clip(0.0, 1.0)
+
+        logger.info(
+            f"AOF weights computed: {final_weights.shape[0]} bars × "
+            f"{final_weights.shape[1]} assets"
+        )
+        return final_weights
+
     def _stage_backtest(
         self,
         prices: pd.DataFrame,
@@ -401,7 +510,11 @@ class PortfolioPipeline:
                 columns.extend(["macd", "macd_signal", "macd_hist", "macd_hist_rising"])
             elif alpha.type == AlphaType.BOLLINGER:
                 columns.extend(["bb_upper", "bb_middle", "bb_lower", "bb_bandwidth", "bb_pct"])
-        
+            elif alpha.type == AlphaType.RISK_FACTOR:
+                columns.extend([
+                    "rf_macd_hist", "rf_rsi", "rf_volatility", "rf_bb_pctb", "rf_vol_ratio"
+                ])
+
         return list(set(columns))
     
     def _save_outputs(self) -> None:

@@ -24,6 +24,7 @@ class AlphaType(str, Enum):
     MACD = "macd"
     BOLLINGER = "bollinger"
     POLYMARKET = "polymarket"
+    RISK_FACTOR = "risk_factor"  # AOF Layer 1: 5-feature risk-aware bundle
 
 
 class StrategyType(str, Enum):
@@ -49,6 +50,7 @@ class PortfolioAlgorithm(str, Enum):
     RISK_PARITY = "risk_parity"
     POLYMARKET = "polymarket"
     EQUAL_WEIGHT = "equal_weight"
+    AOF = "aof"  # Agentic Optimization Framework: RL agent + MinVar solver
 
 
 @dataclass
@@ -303,6 +305,48 @@ class PresetConfigs:
             data=DataConfig(exchange="portfoliobench")
         )
     
+    @staticmethod
+    def aof_single_asset(
+        pairs: List[str] = None,
+        timerange: str = "20230101-20260101",
+        model_path: str = None,
+    ) -> PipelineConfig:
+        """AOF single-asset baseline: RL agent + MinVar solver on US stocks.
+
+        Requires a trained model at ``aof/models/aof_agent.zip``.
+        Train first with: ``python -m aof.train --pair AAPL/USD``
+        """
+        if pairs is None:
+            pairs = ["AAPL/USD"]
+
+        aof_params = {}
+        if model_path:
+            aof_params["model_path"] = model_path
+
+        return PipelineConfig(
+            name="AOF Single-Asset Baseline",
+            description=(
+                "Agentic Optimization Framework: RiskFactorAlpha (L1) → "
+                "PPO agent (L2) → MinVar solver (L3)"
+            ),
+            alpha=[AlphaConfig(type=AlphaType.RISK_FACTOR, params={})],
+            strategies=[],
+            portfolio=PortfolioConfig(
+                algorithm=PortfolioAlgorithm.AOF,
+                strategies=[],
+                strategy_weights={},
+                rebalance_frequency="daily",
+                params=aof_params,
+            ),
+            backtest=BacktestConfig(
+                timerange=timerange,
+                timeframe="1d",
+                pairs=pairs,
+                initial_capital=100_000.0,
+            ),
+            data=DataConfig(exchange="portfoliobench"),
+        )
+
     @staticmethod
     def risk_parity_portfolio(pairs: List[str] = None) -> PipelineConfig:
         """Risk parity portfolio across multiple asset classes."""
